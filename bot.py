@@ -42,7 +42,7 @@ TIKTOK_URL_RE = re.compile(
 )
 
 HELP_TEXT = (
-    "<b>tiktok-downloader-bot</b>\n\n"
+    "<b>Tiktok Downloader</b>\n\n"
     "Send me a TikTok link and I will send the video back "
     "<b>without a watermark</b>.\n\n"
     "<b>Commands</b>\n"
