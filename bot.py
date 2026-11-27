@@ -1,0 +1,214 @@
+"""tiktok-downloader-bot — Telegram bot that downloads TikTok videos.
+
+Send a TikTok link, get the video back without a watermark.
+Use /mp3 <link> to get the audio only.
+
+The token is read from the BOT_TOKEN environment variable (preferred)
+or from token.txt (local fallback, gitignored — never commit it).
+"""
+
+import asyncio
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from collections import defaultdict, deque
+from pathlib import Path
+
+from telegram import Update
+from telegram.constants import ParseMode
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+BASE_DIR = Path(__file__).resolve().parent
+
+# --- Tunables (environment overrides, see .env.example) -------------------
+MAX_VIDEO_MB = int(os.environ.get("MAX_VIDEO_MB", "50"))      # Telegram bot upload limit
+RATE_LIMIT_COUNT = int(os.environ.get("RATE_LIMIT_COUNT", "5"))
+RATE_LIMIT_WINDOW = int(os.environ.get("RATE_LIMIT_WINDOW", "600"))  # seconds
+DOWNLOAD_TIMEOUT = int(os.environ.get("DOWNLOAD_TIMEOUT", "180"))
+
+TIKTOK_URL_RE = re.compile(
+    r"https?://(?:www\.|m\.|vm\.|vt\.)?tiktok\.com/[^\s]+", re.IGNORECASE
+)
+
+HELP_TEXT = (
+    "<b>tiktok-downloader-bot</b>\n\n"
+    "Send me a TikTok link and I will send the video back "
+    "<b>without a watermark</b>.\n\n"
+    "<b>Commands</b>\n"
+    "/start — show this help\n"
+    "/help — show this help\n"
+    "/mp3 &lt;link&gt; — download the audio (MP3) of a TikTok video\n\n"
+    "Short links (vm.tiktok.com / vt.tiktok.com) and full links "
+    "(tiktok.com/@user/video/…) are both supported. "
+    "Photo slideshows are sent as a video when TikTok provides one; "
+    "pure image posts are not supported yet."
+)
+
+# Per-user request timestamps for rate limiting, and a lock per user so
+# one user cannot run parallel downloads.
+_user_hits: dict[int, deque] = defaultdict(deque)
+_user_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+
+
+def load_token() -> str:
+    token = os.environ.get("BOT_TOKEN", "").strip()
+    if token:
+        return token
+    token_file = BASE_DIR / "token.txt"
+    if token_file.exists():
+        return token_file.read_text(encoding="utf-8").strip()
+    return ""
+
+
+def rate_limited(user_id: int) -> bool:
+    now = time.time()
+    hits = _user_hits[user_id]
+    while hits and hits[0] < now - RATE_LIMIT_WINDOW:
+        hits.popleft()
+    if len(hits) >= RATE_LIMIT_COUNT:
+        return True
+    hits.append(now)
+    return False
+
+
+def find_tiktok_url(text: str) -> str | None:
+    match = TIKTOK_URL_RE.search(text or "")
+    return match.group(0).rstrip(").,") if match else None
+
+
+def download(url: str, audio_only: bool, workdir: Path) -> Path:
+    """Download with yt-dlp and return the produced file.
+
+    yt-dlp's TikTok extractor serves the clean (watermark-free) stream
+    when it is available for the post.
+    """
+    outtmpl = str(workdir / "%(id)s.%(ext)s")
+    cmd = [
+        sys.executable, "-m", "yt_dlp",
+        "--no-playlist",
+        "--no-warnings",
+        "--socket-timeout", "30",
+        "--retries", "3",
+        "-o", outtmpl,
+    ]
+    # Optional cookies help with region / login-gated posts.
+    cookies = BASE_DIR / "cookies.txt"
+    if cookies.exists():
+        cmd += ["--cookies", str(cookies)]
+    if audio_only:
+        cmd += ["-x", "--audio-format", "mp3", "--audio-quality", "0"]
+    else:
+        cmd += ["-f", "mp4/best", "--merge-output-format", "mp4"]
+    cmd.append(url)
+
+    result = subprocess.run(
+        cmd, capture_output=True, text=True, timeout=DOWNLOAD_TIMEOUT
+    )
+    files = [p for p in workdir.iterdir() if p.is_file()]
+    if result.returncode != 0 or not files:
+        tail = "\n".join((result.stderr or result.stdout).splitlines()[-15:])
+        raise RuntimeError(tail.strip() or "yt-dlp failed without an error message")
+    # The media file is the largest output (info JSON etc. are smaller).
+    return max(files, key=lambda p: p.stat().st_size)
+
+
+async def process_link(update: Update, url: str, audio_only: bool) -> None:
+    user = update.effective_user
+    chat = update.effective_chat
+    if rate_limited(user.id):
+        await update.message.reply_text(
+            f"Slow down — max {RATE_LIMIT_COUNT} downloads per "
+            f"{RATE_LIMIT_WINDOW // 60} minutes. Try again in a bit."
+        )
+        return
+
+    async with _user_locks[user.id]:
+        status = await update.message.reply_text(
+            "Downloading audio…" if audio_only else "Downloading video…"
+        )
+        workdir = Path(tempfile.mkdtemp(prefix="ttdl-"))
+        try:
+            media = await asyncio.to_thread(download, url, audio_only, workdir)
+            size_mb = media.stat().st_size / (1024 * 1024)
+            if size_mb > MAX_VIDEO_MB:
+                await status.edit_text(
+                    f"That file is {size_mb:.1f} MB — over Telegram's "
+                    f"{MAX_VIDEO_MB} MB bot limit, so I can't send it."
+                )
+                return
+            await status.edit_text("Uploading…")
+            with media.open("rb") as fh:
+                if audio_only:
+                    await chat.send_audio(audio=fh, filename=media.name)
+                else:
+                    await chat.send_video(
+                        video=fh, filename=media.name, supports_streaming=True
+                    )
+            await status.delete()
+        except subprocess.TimeoutExpired:
+            await status.edit_text(
+                f"Download timed out after {DOWNLOAD_TIMEOUT}s. "
+                "The link may be region-locked — try another one."
+            )
+        except RuntimeError as e:
+            await status.edit_text(
+                "Download failed. Full error from yt-dlp:\n\n"
+                f"<pre>{str(e)[:3500]}</pre>",
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception as e:  # keep the bot alive on unexpected errors
+            await status.edit_text(f"Something went wrong: {e}")
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(HELP_TEXT, parse_mode=ParseMode.HTML)
+
+
+async def cmd_mp3(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    url = find_tiktok_url(" ".join(context.args)) if context.args else None
+    if not url:
+        await update.message.reply_text("Usage: /mp3 <TikTok link>")
+        return
+    await process_link(update, url, audio_only=True)
+
+
+async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    url = find_tiktok_url(update.message.text or "")
+    if not url:
+        await update.message.reply_text(
+            "That doesn't look like a TikTok link. Send me a tiktok.com link."
+        )
+        return
+    await process_link(update, url, audio_only=False)
+
+
+def main() -> None:
+    token = load_token()
+    if not token:
+        raise SystemExit(
+            "No token found. Set BOT_TOKEN or put your token in token.txt "
+            "(see README)."
+        )
+    app = Application.builder().token(token).build()
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("help", cmd_start))
+    app.add_handler(CommandHandler("mp3", cmd_mp3))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))
+    print("tiktok-downloader-bot is running…")
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    main()

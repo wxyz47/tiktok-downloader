@@ -1,0 +1,12 @@
+# Secrets — never commit these
+token.txt
+cookies.txt
+.env
+
+# Python environments and caches
+venv/
+__pycache__/
+*.pyc
+
+# Logs
+*.log
