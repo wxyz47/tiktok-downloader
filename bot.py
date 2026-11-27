@@ -105,6 +105,9 @@ def download(url: str, audio_only: bool, workdir: Path) -> Path:
     cookies = BASE_DIR / "cookies.txt"
     if cookies.exists():
         cmd += ["--cookies", str(cookies)]
+    # Only for networks behind a TLS-intercepting proxy (see README).
+    if os.environ.get("YTDLP_NO_CHECK_CERT") == "1":
+        cmd += ["--no-check-certificates"]
     if audio_only:
         cmd += ["-x", "--audio-format", "mp3", "--audio-quality", "0"]
     else:
