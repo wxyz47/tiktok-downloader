@@ -1,4 +1,4 @@
-# tiktok-downloader-bot 🎵
+# tiktok-downloader 🎵
 
 A Telegram bot that downloads TikTok videos **without a watermark**:
 send a TikTok link, get the video back in the chat. Use `/mp3 <link>`
@@ -35,8 +35,8 @@ per 10 minutes by default) and one download at a time per user.
 2. **Clone and create a virtualenv:**
 
    ```bash
-   git clone https://github.com/wxyz47/tiktok-downloader-bot.git
-   cd tiktok-downloader-bot
+   git clone https://github.com/wxyz47/tiktok-downloader.git
+   cd tiktok-downloader
 
    python3 -m venv venv
    venv/bin/pip install -r requirements.txt
@@ -71,15 +71,15 @@ per 10 minutes by default) and one download at a time per user.
    …or with systemd:
 
    ```ini
-   # ~/.config/systemd/user/tiktok-downloader-bot.service
+   # ~/.config/systemd/user/tiktok-downloader.service
    [Unit]
-   Description=tiktok-downloader-bot Telegram bot
+   Description=tiktok-downloader Telegram bot
    After=network-online.target
 
    [Service]
-   WorkingDirectory=/path/to/tiktok-downloader-bot
+   WorkingDirectory=/path/to/tiktok-downloader
    Environment=BOT_TOKEN=123456789:AA-your-telegram-bot-token
-   ExecStart=/path/to/tiktok-downloader-bot/venv/bin/python bot.py
+   ExecStart=/path/to/tiktok-downloader/venv/bin/python bot.py
    Restart=always
 
    [Install]
@@ -87,7 +87,7 @@ per 10 minutes by default) and one download at a time per user.
    ```
 
    ```bash
-   systemctl --user enable --now tiktok-downloader-bot
+   systemctl --user enable --now tiktok-downloader
    ```
 
 ## Commands

@@ -1,4 +1,4 @@
-"""tiktok-downloader-bot — Telegram bot that downloads TikTok videos.
+"""tiktok-downloader — Telegram bot that downloads TikTok videos.
 
 Send a TikTok link, get the video back without a watermark.
 Use /mp3 <link> to get the audio only.
@@ -313,7 +313,7 @@ def main() -> None:
     app.add_handler(CommandHandler("help", cmd_start))
     app.add_handler(CommandHandler("mp3", cmd_mp3))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))
-    print("tiktok-downloader-bot is running…")
+    print("tiktok-downloader is running…")
     app.run_polling()
 
 
