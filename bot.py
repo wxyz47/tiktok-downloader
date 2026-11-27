@@ -18,8 +18,9 @@ import time
 from collections import defaultdict, deque
 from pathlib import Path
 
-from telegram import Update
+from telegram import Message, Update
 from telegram.constants import ParseMode
+from telegram.error import NetworkError, TimedOut
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -166,6 +167,44 @@ def compress_to_fit(src: Path, workdir: Path, target_mb: float) -> Path:
     return dst
 
 
+async def safe_edit(message: Message, text: str, **kwargs) -> None:
+    """Edit a status message, retrying transient Telegram network errors.
+
+    If every attempt fails the flow continues anyway — the important
+    part is delivering the file, not the status text.
+    """
+    for attempt in range(3):
+        try:
+            await message.edit_text(text, **kwargs)
+            return
+        except (NetworkError, TimedOut):
+            if attempt < 2:
+                await asyncio.sleep(2 * (attempt + 1))
+        except Exception:
+            return
+
+
+async def send_media(chat, media: Path, audio_only: bool) -> None:
+    """Send the file, retrying transient network errors once."""
+    for attempt in range(2):
+        try:
+            with media.open("rb") as fh:
+                if audio_only:
+                    await chat.send_audio(
+                        audio=fh, filename=media.name, write_timeout=300
+                    )
+                else:
+                    await chat.send_video(
+                        video=fh, filename=media.name,
+                        supports_streaming=True, write_timeout=300,
+                    )
+            return
+        except (NetworkError, TimedOut):
+            if attempt == 1:
+                raise
+            await asyncio.sleep(3)
+
+
 async def process_link(update: Update, url: str, audio_only: bool) -> None:
     user = update.effective_user
     chat = update.effective_chat
@@ -185,43 +224,44 @@ async def process_link(update: Update, url: str, audio_only: bool) -> None:
             media = await asyncio.to_thread(download, url, audio_only, workdir)
             size_mb = media.stat().st_size / (1024 * 1024)
             if size_mb > MAX_VIDEO_MB and not audio_only:
-                await status.edit_text(
+                await safe_edit(
+                    status,
                     f"That video is {size_mb:.1f} MB — over Telegram's "
-                    f"{MAX_VIDEO_MB} MB bot limit. Compressing it to fit…"
+                    f"{MAX_VIDEO_MB} MB bot limit. Compressing it to fit…",
                 )
                 media = await asyncio.to_thread(
                     compress_to_fit, media, workdir, MAX_VIDEO_MB - 1
                 )
                 size_mb = media.stat().st_size / (1024 * 1024)
             if size_mb > MAX_VIDEO_MB:
-                await status.edit_text(
+                await safe_edit(
+                    status,
                     f"That file is {size_mb:.1f} MB even after compression — "
                     f"over Telegram's {MAX_VIDEO_MB} MB bot limit, "
-                    "so I can't send it."
+                    "so I can't send it.",
                 )
                 return
-            await status.edit_text("Uploading…")
-            with media.open("rb") as fh:
-                if audio_only:
-                    await chat.send_audio(audio=fh, filename=media.name)
-                else:
-                    await chat.send_video(
-                        video=fh, filename=media.name, supports_streaming=True
-                    )
-            await status.delete()
+            await safe_edit(status, "Uploading…")
+            await send_media(chat, media, audio_only)
+            try:
+                await status.delete()
+            except Exception:
+                pass
         except subprocess.TimeoutExpired:
-            await status.edit_text(
+            await safe_edit(
+                status,
                 f"Download timed out after {DOWNLOAD_TIMEOUT}s. "
-                "The link may be region-locked — try another one."
+                "The link may be region-locked — try another one.",
             )
         except RuntimeError as e:
-            await status.edit_text(
+            await safe_edit(
+                status,
                 "Download failed. Full error from yt-dlp:\n\n"
                 f"<pre>{str(e)[:3500]}</pre>",
                 parse_mode=ParseMode.HTML,
             )
         except Exception as e:  # keep the bot alive on unexpected errors
-            await status.edit_text(f"Something went wrong: {e}")
+            await safe_edit(status, f"Something went wrong: {e}")
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
 
@@ -255,7 +295,20 @@ def main() -> None:
             "No token found. Set BOT_TOKEN or put your token in token.txt "
             "(see README)."
         )
-    app = Application.builder().token(token).build()
+    app = (
+        Application.builder()
+        .token(token)
+        .connect_timeout(30)
+        .read_timeout(60)
+        .write_timeout(300)
+        .pool_timeout(30)
+        .build()
+    )
+
+    async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+        print(f"Handler error: {context.error!r}", flush=True)
+
+    app.add_error_handler(on_error)
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_start))
     app.add_handler(CommandHandler("mp3", cmd_mp3))
