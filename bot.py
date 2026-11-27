@@ -125,6 +125,47 @@ def download(url: str, audio_only: bool, workdir: Path) -> Path:
     return max(files, key=lambda p: p.stat().st_size)
 
 
+def probe_duration(path: Path) -> float:
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "csv=p=0", str(path)],
+        capture_output=True, text=True, timeout=30,
+    )
+    return float(out.stdout.strip())
+
+
+def compress_to_fit(src: Path, workdir: Path, target_mb: float) -> Path:
+    """Re-encode a video so it fits target_mb, aiming just under it.
+
+    Two-pass-style single encode: total bitrate is derived from the
+    duration, audio is fixed at 96 kbps, the rest goes to the video.
+    Tries again 20% lower if the first attempt is still too big.
+    """
+    duration = probe_duration(src)
+    if duration <= 0:
+        raise RuntimeError("Could not read the video duration for compression.")
+    dst = workdir / "compressed.mp4"
+    for factor in (0.97, 0.78, 0.6):
+        total_kbps = target_mb * 8192 * factor / duration
+        video_kbps = max(200, int(total_kbps - 96))
+        result = subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", str(src),
+             "-c:v", "libx264", "-preset", "veryfast",
+             "-b:v", f"{video_kbps}k", "-maxrate", f"{video_kbps}k",
+             "-bufsize", f"{video_kbps * 2}k",
+             "-c:a", "aac", "-b:a", "96k",
+             "-movflags", "+faststart", str(dst)],
+            capture_output=True, text=True, timeout=DOWNLOAD_TIMEOUT * 2,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                "Compression failed:\n" + "\n".join(result.stderr.splitlines()[-10:])
+            )
+        if dst.stat().st_size <= target_mb * 1024 * 1024:
+            return dst
+    return dst
+
+
 async def process_link(update: Update, url: str, audio_only: bool) -> None:
     user = update.effective_user
     chat = update.effective_chat
@@ -143,10 +184,20 @@ async def process_link(update: Update, url: str, audio_only: bool) -> None:
         try:
             media = await asyncio.to_thread(download, url, audio_only, workdir)
             size_mb = media.stat().st_size / (1024 * 1024)
+            if size_mb > MAX_VIDEO_MB and not audio_only:
+                await status.edit_text(
+                    f"That video is {size_mb:.1f} MB — over Telegram's "
+                    f"{MAX_VIDEO_MB} MB bot limit. Compressing it to fit…"
+                )
+                media = await asyncio.to_thread(
+                    compress_to_fit, media, workdir, MAX_VIDEO_MB - 1
+                )
+                size_mb = media.stat().st_size / (1024 * 1024)
             if size_mb > MAX_VIDEO_MB:
                 await status.edit_text(
-                    f"That file is {size_mb:.1f} MB — over Telegram's "
-                    f"{MAX_VIDEO_MB} MB bot limit, so I can't send it."
+                    f"That file is {size_mb:.1f} MB even after compression — "
+                    f"over Telegram's {MAX_VIDEO_MB} MB bot limit, "
+                    "so I can't send it."
                 )
                 return
             await status.edit_text("Uploading…")

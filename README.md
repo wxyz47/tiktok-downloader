@@ -18,8 +18,9 @@ per 10 minutes by default) and one download at a time per user.
   parallel downloads from the same user are serialized
 - **Optional cookies** — drop a `cookies.txt` next to `bot.py` to get
   past region- or login-gated posts (used automatically when present)
-- **Size guard** — files over Telegram's 50 MB bot limit are reported
-  with their actual size instead of failing silently
+- **Auto-compress oversized videos** — videos over Telegram's 50 MB bot
+  limit are re-encoded with ffmpeg (bitrate derived from the duration)
+  to fit just under the limit, instead of being refused
 
 ## Requirements
 
@@ -104,7 +105,7 @@ per 10 minutes by default) and one download at a time per user.
 TikTok link
   → URL extracted from the message (short links resolved by yt-dlp)
   → yt-dlp download (clean stream, optional cookies.txt)
-  → size check against Telegram's 50 MB bot limit
+  → if over Telegram's 50 MB bot limit: ffmpeg re-encode to fit
   → video / audio sent back to the chat
   → temp files deleted
 ```
